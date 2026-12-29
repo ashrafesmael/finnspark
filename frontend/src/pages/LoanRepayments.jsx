@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useEffect } from 'react'
 import {
   Receipt, Plus, Download, Upload, CheckCircle2, Clock, XCircle,
   FileText, Search, Building2, User, DollarSign, Lock,
@@ -670,7 +670,7 @@ function RecordPaymentModal({ branchId, borrowers, preselectedBusinessId, onClos
   const [loanNumber, setLoanNumber] = useState('')
   const [paymentDate, setPaymentDate] = useState(new Date().toISOString().split('T')[0])
   const [amountEur, setAmountEur] = useState('')
-  const [exchangeRate, setExchangeRate] = useState(0.76)
+  const [exchangeRate, setExchangeRate] = useState('')
   const [paymentMethod, setPaymentMethod] = useState('Bank Transfer')
   const [referenceNumber, setReferenceNumber] = useState('')
   const [notes, setNotes] = useState('')
@@ -681,9 +681,13 @@ function RecordPaymentModal({ branchId, borrowers, preselectedBusinessId, onClos
     return borrowers.find((b) => b.business_id === Number(businessId))
   }, [borrowers, businessId])
 
+  // start from the rate this startup's latest payment was recorded at
+  const startRate = selectedBorrower?.repayment_rate
+  useEffect(() => { setExchangeRate(startRate || '') }, [businessId, startRate])
+
   const calculatedJod = useMemo(() => {
     const amt = parseFloat(amountEur) || 0
-    const rate = parseFloat(exchangeRate) || 0.76
+    const rate = parseFloat(exchangeRate) || 0
     return (amt * rate).toFixed(3)
   }, [amountEur, exchangeRate])
 
@@ -817,7 +821,7 @@ function RecordPaymentModal({ branchId, borrowers, preselectedBusinessId, onClos
             <label className="xs strong" style={{display: "block", marginBottom: 4}}>FX Rate (EUR➔JOD)</label>
             <input
               type="number"
-              step="0.0001"
+              step="any"
               value={exchangeRate}
               onChange={(e) => setExchangeRate(e.target.value)}
               className="input"
@@ -1090,7 +1094,7 @@ function StartupStatementModal({ branchId, businessId, onClose, onRecordPay }) {
           )}
           <p className="muted xs">
             Grants (Track I stipends/vouchers and Track II co-financing) are not repayable. Repayments offset the Track II loan only.
-            The balance column reflects instalments and refinancing; fees are charges, not repayments.
+            The balance column is the loan received less instalments and refinancing. An upfront fee is a charge: it counts as collected above, but does not reduce this column.
           </p>
         </div>
       </div>
@@ -1188,7 +1192,7 @@ function EditPaymentModal({ branchId, repayment, loans, onClose, onSuccess }) {
             <label className="xs strong" style={{display: "block", marginBottom: 4}}>Exchange Rate (EUR/JOD)</label>
             <input
               type="number"
-              step="0.0001"
+              step="any"
               value={exchangeRate}
               onChange={(e) => setExchangeRate(e.target.value)}
               className="input"

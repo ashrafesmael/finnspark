@@ -270,7 +270,15 @@ def main():
             case.investment_amount = approved if old > 0 else case.investment_amount
             case.forex_rate = new_rate
             case.disbursement_amount = disb_eur
-            case.disbursement_amount_jod = disb_jod
+            # a restructured loan's principal includes the balance carried over
+            # from the loan it replaced; the corrected cash total is kept
+            carried_over = sum(1 for l in loans if (b := biz_by_ref.get(str(l["Loan ref"]).strip()))
+                               and b.id == biz_id) > 1
+            if carried_over and 0 < (case.disbursement_amount_jod or 0) < disb_jod:
+                warnings.append(f"{biz_name(db, biz_id)}: disbursed JOD {case.disbursement_amount_jod} kept "
+                                f"(loan principals add up to {disb_jod}, including carried-over balance)")
+            else:
+                case.disbursement_amount_jod = disb_jod
             borrower = str(next((l.get("Borrower (Loandisk)") for l in loans
                                  if biz_by_ref.get(str(l["Loan ref"]).strip()).id == biz_id), "")).strip()
             if not (case.ceo_name or "").strip() and borrower:

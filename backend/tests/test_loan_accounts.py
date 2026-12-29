@@ -175,3 +175,47 @@ def test_link_script_only_fills_blank_loan_numbers(startup, capsys):
     assert s.numbers() == ["9008", ""]
     link_repayments_to_loans.main(apply=True)
     assert s.numbers() == ["9008", "9009"]
+
+
+def test_upfront_fee_on_the_schedule_counts_in_the_statement(startup):
+    s = startup("Upfront Fee Ltd", {"9001": (6, False)}, [("9001", 100)])
+    with SessionLocal() as db:
+        db.add(PaymentScheduleEntry(case_id=s.case_id, loan_number="9001", currency="JOD", amount=40,
+                                    principal_amount=0, fee_amount=40, due_date=TODAY - timedelta(days=90)))
+        db.add(LoanRepayment(branch_id=1, business_id=s.id, case_id=s.case_id, loan_number="9001",
+                             payment_date=TODAY - timedelta(days=90), amount=50, amount_jod=40,
+                             exchange_rate=0.8, status="completed", entry_type="fee"))
+        db.commit()
+    led, row = s.ledger(), s.overview()
+    assert led["outstanding_incl_charges_jod"] == row["outstanding_incl_charges_jod"] == 500
+    assert led["total_repaid_eur"] == row["total_repaid_eur"] == 175
+    assert led["principal_collected_eur"] + led["charges_collected_eur"] == 175
+
+
+def test_new_payments_use_the_rate_of_the_startups_latest_payment(startup):
+    s = startup("Rate Ltd", {"9001": (6, False)})
+    assert s.overview()["repayment_rate"] == 0.8           # no payment yet: the loan's own rate
+    with SessionLocal() as db:
+        db.query(InvestmentCase).filter_by(id=s.case_id).update({"forex_rate": 1.0})
+        db.commit()
+    assert s.overview()["repayment_rate"] == 0.826446      # nor a loan rate: the statements' 1.21
+    assert s.pay(amount=713.9, exchange_rate=0.82644628).json()["amount_jod"] == 590
+    assert s.overview()["repayment_rate"] == 0.826446
+    assert s.pay(amount=713.9, exchange_rate=None).json()["amount_jod"] == 590
+    header = ["Startup / Business Name *", "Payment Date *", "Amount (EUR) *", "FX Rate (EUR/JOD)",
+              "Payment Method", "Reference / Receipt #", "Principal Portion (EUR)", "Notes", "Loan #"]
+    res = _upload(s, "import/", header, [[s.name, str(TODAY), 713.9, None, "Cash", "", None, "", ""]])
+    assert res["imported_count"] == 1
+    assert s.loan("9001")["paid_to_date"] == 3 * 590
+
+
+def test_editing_a_payment_keeps_the_jod_received(startup):
+    s = startup("Edit Ltd", {"9001": (6, False)}, [("9001", 100)])
+    with SessionLocal() as db:                             # stored rate does not reproduce the JOD
+        db.query(LoanRepayment).filter_by(business_id=s.id).update({"exchange_rate": 0.76})
+        db.commit()
+        rid = db.query(LoanRepayment).filter_by(business_id=s.id).one().id
+    edit = lambda **body: client.put(f"/api/repayments/1/{rid}/", headers=s.headers, json=body).json()["amount_jod"]
+    assert edit(amount=125, exchange_rate=0.76, notes="corrected note") == 100
+    assert edit(amount=250, exchange_rate=0.76) == 200
+    assert edit(amount=250, exchange_rate=0.5) == 125

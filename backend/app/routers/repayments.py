@@ -22,6 +22,10 @@ router = APIRouter(tags=["loan_repayments"])
 
 
 
+# the financial statements convert at 1.21 EUR per JOD
+STATEMENT_RATE = round(1 / 1.21, 6)
+
+
 def _enrolled_business_ids(db: Session, branch_id: int, program_id: int) -> set[int]:
     """Businesses participating in a programme (Track II participants for the
     acceleration stream), via their programme enrollments."""
@@ -46,6 +50,20 @@ def _display_names(biz: Business, case=None) -> dict:
         "business_name_en": (biz.name_en or "").strip() or None,
         "entrepreneur": entrepreneur,
     }
+
+def _repayment_rate(db: Session, business_id, case=None) -> float:
+    """EUR/JOD rate for a startup's next repayment: the one its latest payment
+    was recorded at, else its loan's rate, else the financial statements' rate."""
+    last = db.query(LoanRepayment).filter(
+        LoanRepayment.business_id == business_id, LoanRepayment.status == "completed",
+        LoanRepayment.amount > 0, LoanRepayment.amount_jod > 0).order_by(
+        LoanRepayment.payment_date.desc(), LoanRepayment.id.desc()).first()
+    if last:
+        return round(last.amount_jod / last.amount, 6)
+    if case and case.forex_rate and case.forex_rate != 1.0:
+        return float(case.forex_rate)
+    return STATEMENT_RATE
+
 
 def repayment_ser(r: LoanRepayment, db: Session) -> dict:
     biz = r.business
@@ -295,6 +313,7 @@ def loans_overview(
             "currency": c.currency or "EUR",
             "disbursement_currency": "JOD",
             "exchange_rate": rate,
+            "repayment_rate": _repayment_rate(db, c.business_id, c),
             "disbursed_eur": disb_eur,
             "disbursed_jod": disb_jod,
             "total_repaid_eur": round(total_repaid_eur, 2),
@@ -384,7 +403,7 @@ class RepaymentCreateIn(BaseModel):
     amount: float
     currency: str = "EUR"
     disbursement_currency: str = "JOD"
-    exchange_rate: float = 0.76
+    exchange_rate: Optional[float] = None    # default: see _repayment_rate
     principal_amount: Optional[float] = None
     interest_amount: float = 0.0
     payment_method: str = "Bank Transfer"
@@ -410,8 +429,9 @@ def create_repayment(
     if data.amount <= 0:
         raise HTTPException(status_code=400, detail="Repayment amount must be greater than zero.")
 
-    rate = float(data.exchange_rate if data.exchange_rate is not None else 0.76)
     amt_eur = float(data.amount)
+    rate = float(data.exchange_rate or _repayment_rate(
+        db, biz.id, db.query(InvestmentCase).filter(InvestmentCase.business_id == biz.id).first()))
     amt_jod = round(amt_eur * rate, 3)
 
     int_amt = float(data.interest_amount or 0.0)
@@ -725,7 +745,7 @@ def download_repayment_template(
     for c in cases:
         biz = db.get(Business, c.business_id) if c.business_id else None
         cname = (biz.name if biz else None) or c.company_name or ""
-        rate = float(c.forex_rate if (c.forex_rate and c.forex_rate != 1.0) else 0.76)
+        rate = _repayment_rate(db, c.business_id, c)
 
         # one row per loan still being repaid, so the loan is already filled in
         loans = _loans_of(db.query(PaymentScheduleEntry).filter(PaymentScheduleEntry.case_id == c.id).all())
@@ -734,7 +754,7 @@ def download_repayment_template(
             values = [cname, today_str, None, rate, "Bank Transfer", "", None, "", loan_number]
             for c_idx, value in enumerate(values, 1):   # the user enters the amount
                 ws.cell(row=row_num, column=c_idx, value=value).border = thin_border
-            ws.cell(row=row_num, column=4).number_format = "0.0000"
+            ws.cell(row=row_num, column=4).number_format = "0.000000"
             row_num += 1
 
     widths = [32, 16, 18, 18, 18, 22, 22, 30, 14]
@@ -753,7 +773,7 @@ def download_repayment_template(
         ("Startup / Business Name *", "Exact startup name or partial name matching a startup in this branch."),
         ("Payment Date *", "Date when the payment was received (e.g. 2026-06-15 or 15/06/2026)."),
         ("Amount (EUR) *", "The repayment amount in EUR (number greater than zero, e.g. 2500.00)."),
-        ("FX Rate (EUR/JOD)", "Optional exchange rate from EUR to JOD. Defaults to 0.7600 if left blank."),
+        ("FX Rate (EUR/JOD)", "Optional exchange rate from EUR to JOD. Defaults to the rate of the startup's latest payment if left blank."),
         ("Payment Method", "Allowed: Bank Transfer, Cheque, Cash, Deposit Slip, Mobile Wallet, Other (defaults to Bank Transfer)."),
         ("Reference / Receipt #", "Transaction reference number, bank receipt ID, or cheque number."),
         ("Principal Portion (EUR)", "Optional principal amount. If left blank, the entire amount is treated as principal."),
@@ -932,9 +952,10 @@ async def import_repayments(
 
         # FX Rate
         fx_raw = row[col_map.get("fx", 3)] if col_map.get("fx", -1) < len(row) else None
-        rate = _parse_num(fx_raw, 0.76)
+        rate = _parse_num(fx_raw, 0.0)
         if rate <= 0:
-            rate = 0.76
+            rate = _repayment_rate(db, biz.id, db.query(InvestmentCase).filter(
+                InvestmentCase.business_id == biz.id).first())
 
         # Method
         method_raw = row[col_map.get("method", 4)] if col_map.get("method", -1) < len(row) else None
@@ -1673,7 +1694,7 @@ async def upload_repayment_batch(
         jod = _parse_amount(cell(row, "jod"))
         eur = _parse_amount(cell(row, "eur"))
         case = case_by_biz.get(biz.id)
-        rate = float(case.forex_rate) if (case and case.forex_rate and case.forex_rate != 1.0) else 0.76
+        rate = _repayment_rate(db, biz.id, case)
         if eur <= 0 and jod > 0:
             eur = round(jod / rate, 2)
         elif jod <= 0 and eur > 0:
@@ -1987,10 +2008,6 @@ def startup_ledger(branch_id: int, business_id: int, ctx=Depends(require_perm("r
 
     events.sort(key=lambda e: (e["_d"] or date.min, e["source"]))
 
-    counts_toward_balance = lambda e: (e["source"] == "disbursement" and e["kind"] == "loan") \
-        or (e["source"] == "repayment" and e["status"] == "completed"
-            and e.get("entry_type") in ("installment", "refinanced"))
-
     disb_loan_eur = disb_loan_jod = 0.0
     disb_grant_eur = disb_grant_jod = 0.0
     disb_grant1_eur = disb_grant2_eur = 0.0
@@ -2004,6 +2021,10 @@ def startup_ledger(branch_id: int, business_id: int, ctx=Depends(require_perm("r
         PaymentScheduleEntry.case_id == case.id).order_by(
         PaymentScheduleEntry.due_date.asc(), PaymentScheduleEntry.id.asc()).all() if case else []
 
+    # an upfront fee settles the loan only where the schedule charges one
+    balance_types = ("installment", "refinanced") + (
+        ("fee",) if any(e.fee_amount and not e.principal_amount for e in sched_entries) else ())
+
     class _Rep:
         def __init__(self, ev):
             self.amount = ev["amount_eur"]
@@ -2011,9 +2032,8 @@ def startup_ledger(branch_id: int, business_id: int, ctx=Depends(require_perm("r
             self.loan_number = ev["_loan"]
 
     repay_events = [e for e in events if e["source"] == "repayment"
-                    and e.get("_counts") and e.get("entry_type") in ("installment", "refinanced")]
+                    and e.get("_counts") and e.get("entry_type") in balance_types]
 
-    disbursed_loan_i = float(case.disbursement_amount_jod or 0.0) if case else 0.0
     sched_ccy = (sched_entries[0].currency or "").upper() if sched_entries else ""
     for e in events:
         m = (e["_d"].strftime("%Y-%m") if e["_d"] else "unknown")
@@ -2031,12 +2051,12 @@ def startup_ledger(branch_id: int, business_id: int, ctx=Depends(require_perm("r
                     disb_grant1_eur += e["amount_eur"]
                 else:
                     disb_grant2_eur += e["amount_eur"]
-        elif e["source"] == "repayment" and e.get("_counts") and e.get("entry_type") in ("installment", "refinanced"):
+        elif e["source"] == "repayment" and e.get("_counts") and e.get("entry_type") in balance_types:
             repaid_eur += e["amount_eur"]; repaid_jod += e["amount_jod"]
             slot["repaid_eur"] += e["amount_eur"]; slot["repaid_jod"] += e["amount_jod"]
         if (e["source"] == "disbursement" and e["kind"] == "loan") or \
                 (e["source"] == "repayment" and e.get("_counts")
-                 and e.get("entry_type") in ("installment", "refinanced")):
+                 and e.get("entry_type") in balance_types):
             # repayable balance (a): principal only
             running_eur += e["amount_eur"] if e["source"] == "disbursement" else -e["amount_eur"]
             running_jod += e["amount_jod"] if e["source"] == "disbursement" else -e["amount_jod"]
@@ -2268,14 +2288,19 @@ def update_repayment(
             raise HTTPException(status_code=422, detail=str(e))
     if data.payment_date is not None:
         r.payment_date = data.payment_date
+    # the JOD received only changes when the amount or the rate does: some
+    # imported payments hold a JOD figure their stored rate does not reproduce
+    old_amount, old_rate = r.amount, r.exchange_rate
     if data.amount is not None:
         if data.amount <= 0:
             raise HTTPException(status_code=400, detail="Amount must be greater than zero.")
         r.amount = float(data.amount)
     if data.exchange_rate is not None:
         r.exchange_rate = float(data.exchange_rate)
-
-    r.amount_jod = round(r.amount * (r.exchange_rate or 0.76), 3)
+    if r.exchange_rate != old_rate or r.amount_jod is None:
+        r.amount_jod = round(r.amount * (r.exchange_rate or STATEMENT_RATE), 3)
+    elif r.amount != old_amount:
+        r.amount_jod = round(r.amount * r.amount_jod / old_amount, 3)
 
     if data.interest_amount is not None:
         r.interest_amount = float(data.interest_amount)
