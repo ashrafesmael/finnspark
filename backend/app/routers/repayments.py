@@ -168,8 +168,8 @@ def repayments_summary(
         else:
             disbursed_jod += float(c.disbursement_amount_jod or 0.0)
         if case_reps:
-            principal_collected_eur += to_eur(pos["settled_principal_i"])
-            charges_collected_eur += to_eur(pos["settled_charges_i"])
+            principal_collected_eur += pos["collected_principal_eur"]
+            charges_collected_eur += pos["collected_charges_eur"]
             principal_collected_jod += to_jod(pos["settled_principal_i"])
             charges_collected_jod += to_jod(pos["settled_charges_i"])
         principal_out_eur += to_eur(pos["principal_out_i"])
@@ -272,9 +272,9 @@ def loans_overview(
         outstanding_incl_eur = pos["incl_out_eur"]
         principal_out_i = pos["principal_out_i"]
 
-        _entries0 = db.query(PaymentScheduleEntry).filter(
-            PaymentScheduleEntry.case_id == c.id).first()
-        _sched_ccy = (_entries0.currency or "").upper() if _entries0 else ""
+        loans = _loans_of(entries)
+        superseded = _superseded_loans(loans)
+        _sched_ccy = (entries[0].currency or "").upper() if entries else ""
         _disb_sched_ccy = (float(c.disbursement_amount or 0.0) if _sched_ccy == "EUR"
                            else disb_jod)
         pct_repaid = round(100.0 * pos["settled_principal_i"] / _disb_sched_ccy, 1) \
@@ -306,6 +306,8 @@ def loans_overview(
             "outstanding_incl_charges_jod": round(pos["incl_out_i"], 2),
             "pct_repaid": min(100.0, pct_repaid),
             "repayments_count": len(b_repayments),
+            "loans": [{"loan_number": n, "currency": (rows_[0].currency or "").upper(),
+                       "closed": n in superseded} for n, rows_ in loans.items() if n],
             "last_payment_date": last_date,
             "status": "fully_repaid" if (principal_out_i <= 0.01 and total_repaid_eur > 0) else "active",
         })
@@ -376,6 +378,7 @@ def list_repayments(
 class RepaymentCreateIn(BaseModel):
     business_id: int
     case_id: Optional[int] = None
+    loan_number: str = ""      # required when the startup has more than one loan
     schedule_entry_id: Optional[int] = None
     payment_date: date
     amount: float
@@ -423,10 +426,16 @@ def create_repayment(
         if case:
             case_id = case.id
 
+    try:
+        loan_number = _resolve_loan_number(db, case_id, data.loan_number, biz.name)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
     repay = LoanRepayment(
         branch_id=branch_id,
         business_id=biz.id,
         case_id=case_id,
+        loan_number=loan_number,
         schedule_entry_id=data.schedule_entry_id,
         payment_date=data.payment_date,
         amount=amt_eur,
@@ -662,14 +671,14 @@ def download_repayment_template(
     ws.title = "Repayment Import"
 
     # Title Banner
-    ws.merge_cells("A1:H1")
+    ws.merge_cells("A1:I1")
     ws["A1"] = f"finnspark — Startup Loan Repayments Bulk Import Template ({bname})"
     ws["A1"].font = Font(name="Calibri", size=13, bold=True, color="FFFFFF")
     ws["A1"].fill = PatternFill(start_color="0D9488", end_color="0D9488", fill_type="solid")
     ws["A1"].alignment = Alignment(horizontal="left", vertical="center", indent=1)
     ws.row_dimensions[1].height = 28
 
-    ws.merge_cells("A2:H2")
+    ws.merge_cells("A2:I2")
     ws["A2"] = "Fill in the repayments below. Required columns are marked with *. Accepted formats: Date (YYYY-MM-DD or DD/MM/YYYY), Amount (numbers in EUR)."
     ws["A2"].font = Font(name="Calibri", size=9, italic=True, color="475569")
     ws["A2"].fill = PatternFill(start_color="F0FDFA", end_color="F0FDFA", fill_type="solid")
@@ -685,6 +694,7 @@ def download_repayment_template(
         "Reference / Receipt #",
         "Principal Portion (EUR)",
         "Notes",
+        "Loan #",
     ]
 
     ws.row_dimensions[4].height = 24
@@ -717,23 +727,17 @@ def download_repayment_template(
         cname = (biz.name if biz else None) or c.company_name or ""
         rate = float(c.forex_rate if (c.forex_rate and c.forex_rate != 1.0) else 0.76)
 
-        ws.row_dimensions[row_num].height = 20
-        ws.cell(row=row_num, column=1, value=cname)
-        ws.cell(row=row_num, column=2, value=today_str)
-        ws.cell(row=row_num, column=3, value=None) # User enters amount
-        c4 = ws.cell(row=row_num, column=4, value=rate)
-        c4.number_format = "0.0000"
-        ws.cell(row=row_num, column=5, value="Bank Transfer")
-        ws.cell(row=row_num, column=6, value="")
-        ws.cell(row=row_num, column=7, value=None)
-        ws.cell(row=row_num, column=8, value="")
+        # one row per loan still being repaid, so the loan is already filled in
+        loans = _loans_of(db.query(PaymentScheduleEntry).filter(PaymentScheduleEntry.case_id == c.id).all())
+        for loan_number in [n for n in loans if n not in _superseded_loans(loans)] or [""]:
+            ws.row_dimensions[row_num].height = 20
+            values = [cname, today_str, None, rate, "Bank Transfer", "", None, "", loan_number]
+            for c_idx, value in enumerate(values, 1):   # the user enters the amount
+                ws.cell(row=row_num, column=c_idx, value=value).border = thin_border
+            ws.cell(row=row_num, column=4).number_format = "0.0000"
+            row_num += 1
 
-        for c_idx in range(1, 9):
-            ws.cell(row=row_num, column=c_idx).border = thin_border
-
-        row_num += 1
-
-    widths = [32, 16, 18, 18, 18, 22, 22, 30]
+    widths = [32, 16, 18, 18, 18, 22, 22, 30, 14]
     for i, w in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
 
@@ -754,6 +758,7 @@ def download_repayment_template(
         ("Reference / Receipt #", "Transaction reference number, bank receipt ID, or cheque number."),
         ("Principal Portion (EUR)", "Optional principal amount. If left blank, the entire amount is treated as principal."),
         ("Notes", "Optional comments or notes regarding this payment tranche."),
+        ("Loan #", "The loan this payment is for. Required for a startup with more than one loan; otherwise filled in automatically."),
     ]
     for g_idx, (col_name, desc_text) in enumerate(guide_rows, 2):
         ws_guide.cell(row=g_idx, column=1, value=col_name).font = Font(bold=True)
@@ -868,11 +873,13 @@ async def import_repayments(
                     col_map["principal"] = col_i
                 elif any(k in h for k in ("notes", "note", "description", "memo")):
                     col_map["notes"] = col_i
+                elif "loan" in h:
+                    col_map["loan"] = col_i
             break
 
     if header_idx == -1 or "business" not in col_map or "amount" not in col_map:
         # Fallback default columns
-        col_map = {"business": 0, "date": 1, "amount": 2, "fx": 3, "method": 4, "ref": 5, "principal": 6, "notes": 7}
+        col_map = {"business": 0, "date": 1, "amount": 2, "fx": 3, "method": 4, "ref": 5, "principal": 6, "notes": 7, "loan": 8}
         header_idx = 0 if any(str(c).replace(".", "").isdigit() for c in raw_rows[0][2:4]) else 1
 
     # Load all branch businesses for matching
@@ -958,7 +965,16 @@ async def import_repayments(
                 LoanRepayment.reference_number == ref,
             ).first()
 
+        loan_raw = row[col_map["loan"]] if col_map.get("loan", len(row)) < len(row) else None
+        try:
+            loan_number = _resolve_loan_number(
+                db, case_id, loan_raw or (existing.loan_number if existing else ""), biz.name)
+        except ValueError as e:
+            errors.append(f"Row {r_idx}: {e}")
+            continue
+
         if existing:
+            existing.loan_number = loan_number
             existing.payment_date = pay_date
             existing.amount = amt_eur
             existing.exchange_rate = rate
@@ -973,6 +989,7 @@ async def import_repayments(
                 branch_id=branch_id,
                 business_id=biz.id,
                 case_id=case_id,
+                loan_number=loan_number,
                 payment_date=pay_date,
                 amount=amt_eur,
                 currency="EUR",
@@ -1296,11 +1313,72 @@ def _portfolio_positions(db: Session, branch_id: int):
 
 
 
+def _loans_of(entries) -> dict:
+    """A case's schedule split by loan: {loan_number: instalments}, both in due
+    date order. Loan numbers are only unique within a case: two startups can
+    have the same one in different currencies."""
+    loans = {}
+    for e in sorted(entries, key=lambda e: e.due_date or date.max):
+        loans.setdefault(e.loan_number or "", []).append(e)
+    return loans
+
+
+def _superseded_loans(loans: dict) -> set:
+    """Restructured loans: the loan book flags every instalment settled and a
+    later loan carries the balance, so nothing is owed on them any more."""
+    numbers = list(loans)
+    return {n for n in numbers[:-1] if all(e.paid for e in loans[n])}
+
+
+def _payment_loan(loan_number, loans: dict) -> str:
+    """The loan a payment settles. One recorded without a (known) number goes
+    to the startup's current loan, so it is never left out of the figures."""
+    number = (loan_number or "").strip()
+    if number in loans:
+        return number
+    superseded = _superseded_loans(loans)
+    return [n for n in loans if n not in superseded][-1]
+
+
+def _settle(loans: dict, payments) -> tuple:
+    """Settle each loan's instalments, oldest first, with that loan's own
+    payments [(loan_number, amount)]. Returns ({entry id: amount settled},
+    cash beyond the schedules)."""
+    cash = dict.fromkeys(loans, 0.0)
+    for number, amount in payments:
+        cash[_payment_loan(number, loans)] += amount
+    taken = {}
+    for number, entries in loans.items():
+        for e in entries:
+            taken[e.id] = min(max(cash[number], 0.0), float(e.amount or 0.0))
+            cash[number] -= taken[e.id]
+    return taken, sum(cash.values())
+
+
+def _resolve_loan_number(db: Session, case_id, given="", who="This startup") -> str:
+    """The loan number to record on a payment. ValueError when it is not one of
+    the startup's loans, or when there are several and none was chosen."""
+    given = str(given or "").strip()
+    loans = list(_loans_of(db.query(PaymentScheduleEntry).filter(
+        PaymentScheduleEntry.case_id == case_id).all())) if case_id else []
+    loans = [n for n in loans if n]
+    if given not in loans:        # e.g. 1000009.0 from Excel, or "1000009 (top-up)"
+        given = _digits_from(given) or given
+    if not loans or given in loans:
+        return given
+    if given:
+        raise ValueError(f"{who} has no loan {given}. Its loans: {', '.join(loans)}.")
+    if len(loans) > 1:
+        raise ValueError(f"{who} has more than one loan ({', '.join(loans)}). "
+                         "Choose which one this payment is for.")
+    return loans[0]
+
+
 def _case_repay_position(case: InvestmentCase, repayments, entries):
     """Repayable position for one case, in the loan's own currency.
 
     The recorded repayments (cash, including the non-cash refinance row)
-    settle the schedule oldest-first; that walk gives what was collected and
+    settle their own loan's schedule oldest-first; that walk gives what was collected and
     how it splits across principal / interest / fees. What remains
     outstanding is every schedule instalment the cash did not reach that the
     loan book has not flagged settled (a restructured loan's superseded
@@ -1318,12 +1396,14 @@ def _case_repay_position(case: InvestmentCase, repayments, entries):
     charges_i = expected_i - principal_i
     sched_ccy = (entries[0].currency or "").upper() if entries else \
         str(case.currency or "").upper()
-    cash_i = 0.0
+    payments = []
     for r in repayments:
         if sched_ccy == "EUR":
-            cash_i += float(r.amount or 0.0)
+            amount_i = float(r.amount or 0.0)
         else:
-            cash_i += float(r.amount_jod or 0.0) if (r.amount_jod or 0.0) > 0 else float(r.amount or 0.0)
+            amount_i = float(r.amount_jod or 0.0) if (r.amount_jod or 0.0) > 0 else float(r.amount or 0.0)
+        payments.append((r.loan_number, amount_i))
+    cash_i = sum(a for _, a in payments)
 
     if not entries:
         # no repayment schedule: fall back to the approved facility, treating
@@ -1343,35 +1423,36 @@ def _case_repay_position(case: InvestmentCase, repayments, entries):
         # reach an instalment, the cash itself settles it -- its timing is
         # what dates the settlement, so an instalment the cash has not
         # reached *yet* is still owed, flag or no flag
-        remaining = cash_i
-        reached = []
-        for e in entries:
-            t_i = float(e.amount or 0.0)
-            take = min(max(remaining, 0.0), t_i)
-            reached.append(take > 0.005)
-            remaining -= take
-        remaining = cash_i
+        loans = _loans_of(entries)
+        superseded = _superseded_loans(loans)
+        taken, remaining = _settle(loans, payments)
         collected_p = collected_c = 0.0
         outstanding_p = outstanding_c = 0.0
-        for e, is_reached in zip(entries, reached):
-            t_i = float(e.amount or 0.0)
-            take = min(remaining, t_i)
-            share = take / t_i if t_i else 0.0
-            collected_p += float(e.principal_amount or 0.0) * share
-            collected_c += (float(e.interest_amount or 0.0) + float(e.fee_amount or 0.0)) * share
-            remaining -= take
-            unsettled = t_i - take
-            if unsettled > 0.005 and (not e.paid or is_reached):
-                outstanding_p += float(e.principal_amount or 0.0) * (unsettled / t_i)
-                outstanding_c += (float(e.interest_amount or 0.0) + float(e.fee_amount or 0.0)) * (unsettled / t_i)
+        for number, rows in loans.items():
+            for e in rows:
+                t_i = float(e.amount or 0.0)
+                if not t_i:
+                    continue
+                take = taken[e.id]
+                charges = float(e.interest_amount or 0.0) + float(e.fee_amount or 0.0)
+                collected_p += float(e.principal_amount or 0.0) * (take / t_i)
+                collected_c += charges * (take / t_i)
+                unsettled = t_i - take
+                if unsettled > 0.005 and number not in superseded and (not e.paid or take > 0.005):
+                    outstanding_p += float(e.principal_amount or 0.0) * (unsettled / t_i)
+                    outstanding_c += charges * (unsettled / t_i)
         if remaining > 0.005:
             # overpayment beyond the schedule: principal collected
             collected_p += remaining
 
     to_eur = (lambda v: v) if sched_ccy == "EUR" else (lambda v: v / rate if rate else 0.0)
-    to_jod = (lambda v: v * rate) if sched_ccy == "EUR" else (lambda v: v)
+    # split the EUR actually recorded, so principal + charges is what was collected
+    cash_eur = sum(float(r.amount or 0.0) for r in repayments)
+    collected_c_eur = round(cash_eur * collected_c / cash_i, 2) if cash_i else 0.0
     return {
-        "rate": rate, "sched_ccy": sched_ccy,
+        "rate": rate,
+        "collected_principal_eur": round(cash_eur - collected_c_eur, 2),
+        "collected_charges_eur": collected_c_eur, "sched_ccy": sched_ccy,
         "expected_i": expected_i, "principal_i": principal_i, "charges_i": charges_i,
         "cash_i": cash_i,
         "settled_principal_i": collected_p, "settled_charges_i": collected_c,
@@ -1601,6 +1682,14 @@ async def upload_repayment_batch(
             skipped += 1
             continue
 
+        loan_raw = str(cell(row, "loan") or "").strip()
+        try:
+            loan_number = _resolve_loan_number(
+                db, case.id if case else None, loan_raw, biz.name)
+        except ValueError as e:
+            unmatched.append({"row": r_idx, "startup": raw_name, "reason": str(e)})
+            continue
+
         instalment = str(cell(row, "instalment") or "").strip()
         verified_src = str(cell(row, "verified") or "").strip()
         cash_bank = str(cell(row, "cash_bank") or "").strip()
@@ -1608,8 +1697,7 @@ async def upload_repayment_batch(
             "business": biz, "case": case, "date": pdate, "rate": rate,
             "jod": jod, "eur": eur,
             "cohort": str(cell(row, "cohort") or "").strip(),
-            "loan_number": (_digits_from(str(cell(row, "loan") or "")) or
-                            str(cell(row, "loan") or "").strip()),
+            "loan_number": loan_number,
             "payer_name": str(cell(row, "payer") or "").strip(),
             "payment_method": "Cash" if cash_bank.lower().startswith("cash") else "Bank Transfer",
             "channel": str(cell(row, "channel") or "").strip(),
@@ -1623,7 +1711,7 @@ async def upload_repayment_batch(
         raise HTTPException(
             status_code=400,
             detail="No usable repayment rows found"
-                   + (f"; {len(unmatched)} row(s) had an unrecognised startup" if unmatched else "") + ".")
+                   + (f"; {len(unmatched)} row(s) had an unrecognised startup or loan" if unmatched else "") + ".")
 
     if not (title or "").strip():
         months = sorted({p["date"].strftime("%Y-%m") for p in parsed})
@@ -1920,6 +2008,7 @@ def startup_ledger(branch_id: int, business_id: int, ctx=Depends(require_perm("r
         def __init__(self, ev):
             self.amount = ev["amount_eur"]
             self.amount_jod = ev["amount_jod"]
+            self.loan_number = ev["_loan"]
 
     repay_events = [e for e in events if e["source"] == "repayment"
                     and e.get("_counts") and e.get("entry_type") in ("installment", "refinanced")]
@@ -1970,37 +2059,31 @@ def startup_ledger(branch_id: int, business_id: int, ctx=Depends(require_perm("r
     today = date.today()
     # a loan's schedule only counts as owed from that loan's own disbursement:
     # loans (ordered by first instalment) are matched to loan disbursements in
-    # date order; a restructured loan taken on without new cash activates when
-    # the previous loan's schedule ends
-    loan_first_due, loan_last_due = {}, {}
-    for e in sched_entries:
-        ln = e.loan_number or ""
-        if e.due_date:
-            if ln not in loan_first_due or e.due_date < loan_first_due[ln]:
-                loan_first_due[ln] = e.due_date
-            if ln not in loan_last_due or e.due_date > loan_last_due[ln]:
-                loan_last_due[ln] = e.due_date
+    # date order; one that replaced a restructured loan without new cash starts
+    # a month before its first instalment, any other when the previous one ends
+    loans = _loans_of(sched_entries)
+    superseded = _superseded_loans(loans)
     loan_disb_dates = sorted(e["_d"] for e in events
                              if e["source"] == "disbursement" and e["kind"] == "loan"
                              and e["_d"])
-    loan_gate = {}
-    prev_last_due = None
-    for i, ln in enumerate(sorted(loan_first_due, key=lambda k: loan_first_due[k])):
+    loan_gate, replaced_on = {}, {}
+    prev = None
+    for i, (ln, rows) in enumerate(loans.items()):
+        due_dates = [x.due_date for x in rows if x.due_date]
         if i < len(loan_disb_dates):
             loan_gate[ln] = loan_disb_dates[i]
+        elif prev in superseded and due_dates:
+            loan_gate[ln] = due_dates[0] - timedelta(days=31)
         else:
-            loan_gate[ln] = prev_last_due or loan_first_due[ln]
-        prev_last_due = loan_last_due.get(ln, prev_last_due)
+            prev_due = [x.due_date for x in loans.get(prev, []) if x.due_date]
+            loan_gate[ln] = prev_due[-1] if prev_due else (due_dates[0] if due_dates else date.min)
+        if prev in superseded:
+            replaced_on[prev] = loan_gate[ln]
+        prev = ln
     default_gate = loan_disb_dates[0] if loan_disb_dates else None
-    # which instalments the case's recorded cash eventually reaches
-    cash_reached = []
-    _rem = sum((e["amount_eur"] if sched_ccy == "EUR" else e["amount_jod"])
-               for e in repay_events)
-    for e in sched_entries:
-        _t = float(e.amount or 0.0)
-        _take = min(max(_rem, 0.0), _t)
-        cash_reached.append(_take > 0.005)
-        _rem -= _take
+    # which instalments each loan's recorded cash eventually reaches
+    in_ccy = lambda e: e["amount_eur"] if sched_ccy == "EUR" else e["amount_jod"]
+    reached, _ = _settle(loans, [(e["_loan"], in_ccy(e)) for e in repay_events]) if loans else ({}, 0.0)
     to_eur = (lambda v: v) if sched_ccy == "EUR" else (lambda v: v / rate if rate else 0.0)
     to_jod = (lambda v: v * rate) if sched_ccy == "EUR" else (lambda v: v)
     for m_key, slot in monthly.items():
@@ -2017,31 +2100,28 @@ def startup_ledger(branch_id: int, business_id: int, ctx=Depends(require_perm("r
             slot["closing_outstanding_eur"] = slot["closing_outstanding_jod"] = 0.0
             slot["closing_incl_charges_eur"] = slot["closing_incl_charges_jod"] = 0.0
             continue
-        remaining = sum((e["amount_eur"] if sched_ccy == "EUR" else e["amount_jod"])
-                        for e in repay_events if (e["_d"] or date.max) <= cutoff)
+        taken, _ = _settle(loans, [(e["_loan"], in_ccy(e)) for e in repay_events
+                                   if (e["_d"] or date.max) <= cutoff])
         out_p = out_c = 0.0
-        for e, is_reached in zip(sched_entries, cash_reached):
-            gate = loan_gate.get(e.loan_number or "", default_gate)
-            if cutoff < gate:
-                continue   # this loan did not exist yet: it is not owed and
-                           # earlier cash belongs to the loans before it
-            t_i = float(e.amount or 0.0)
-            take = min(remaining, t_i)
-            unsettled = t_i - take
-            # a settled flag retires an instalment only where the recorded
-            # cash never reaches it (restructure bookkeeping) -- and even then
-            # only from its due date onward, or from today on so the current
-            # month closes at the headline figures. Instalments the cash does
-            # reach settle when the cash arrives, flag or no flag.
-            if unsettled > 0.005 and t_i:
-                retired = (e.paid and not is_reached
-                           and (e.due_date is None or e.due_date <= cutoff
-                                or cutoff >= today))
-                if not retired:
-                    share = unsettled / t_i
-                    out_p += float(e.principal_amount or 0.0) * share
-                    out_c += (float(e.interest_amount or 0.0) + float(e.fee_amount or 0.0)) * share
-            remaining -= take
+        for ln, rows in loans.items():
+            if cutoff < loan_gate[ln] or cutoff >= replaced_on.get(ln, date.max):
+                continue   # not disbursed yet, or its balance moved to the next loan
+            for e in rows:
+                t_i = float(e.amount or 0.0)
+                unsettled = t_i - taken[e.id]
+                # a settled flag retires an instalment only where the recorded
+                # cash never reaches it (loan book bookkeeping) -- and even then
+                # only from its due date onward, or from today on so the current
+                # month closes at the headline figures. Instalments the cash does
+                # reach settle when the cash arrives, flag or no flag.
+                if unsettled > 0.005 and t_i:
+                    retired = (e.paid and reached[e.id] <= 0.005
+                               and (e.due_date is None or e.due_date <= cutoff
+                                    or cutoff >= today))
+                    if not retired:
+                        share = unsettled / t_i
+                        out_p += float(e.principal_amount or 0.0) * share
+                        out_c += (float(e.interest_amount or 0.0) + float(e.fee_amount or 0.0)) * share
         slot["closing_outstanding_eur"] = round(to_eur(out_p), 2)
         slot["closing_outstanding_jod"] = round(out_p, 3)
         slot["closing_incl_charges_eur"] = round(to_eur(out_p + out_c), 2)
@@ -2061,15 +2141,8 @@ def startup_ledger(branch_id: int, business_id: int, ctx=Depends(require_perm("r
     today = date.today()
     loan_summaries = []
     if case:
-        loan_numbers = sorted({x.loan_number for x in db.query(PaymentScheduleEntry.loan_number)
-                               .filter(PaymentScheduleEntry.case_id == case.id).all()
-                               if x.loan_number})
-        for ln in loan_numbers:
-            sched = db.query(PaymentScheduleEntry).filter(
-                PaymentScheduleEntry.case_id == case.id,
-                PaymentScheduleEntry.loan_number == ln,
-            ).order_by(PaymentScheduleEntry.due_date.asc()).all()
-            if not sched:
+        for ln, sched in sorted(loans.items()):
+            if not ln:
                 continue
             ccy = (sched[0].currency or "").upper()
             scheduled_total = sum(float(x.amount or 0.0) for x in sched)
@@ -2077,38 +2150,34 @@ def startup_ledger(branch_id: int, business_id: int, ctx=Depends(require_perm("r
                                 if x.due_date and x.due_date <= today)
             paid_to_date = sum(
                 float(e["amount_eur" if ccy == "EUR" else "amount_jod"])
-                for e in events if e.get("_loan") == ln and e["source"] == "repayment"
-                and e["status"] == "completed")
-            unpaid = [x for x in sched if not x.paid and x.due_date]
+                for e in events if e["source"] == "repayment" and e["_counts"]
+                and _payment_loan(e["_loan"], loans) == ln)
+            taken, _ = _settle({ln: sched}, [(ln, paid_to_date)])
+            # An instalment is paid once the recorded payments cover it. Startups
+            # pay in round figures, so being short by under one unit still counts
+            # (the shortfall itself stays in arrears). The loan book's own flag
+            # only decides instalments the payments do not reach.
+            unpaid = [x for x in sched if ln not in superseded
+                      and float(x.amount or 0.0) - taken[x.id] >= 1.0
+                      and not (x.paid and taken[x.id] <= 0.005)]
             next_due = unpaid[0] if unpaid else None
-            paid_count = sum(1 for x in sched if x.paid)
-            all_settled = paid_count >= len(sched)
             # arrears = what should have been paid by today minus what was
-            # (the loan book's own definition). A loan whose instalments are
-            # all flagged settled (restructured/superseded) carries no
-            # arrears -- its balance lives on the restructured loan.
+            # (the loan book's own definition). A restructured loan carries
+            # none -- its balance lives on the loan that replaced it.
+            all_settled = ln in superseded or all(x.paid for x in sched)
             arrears = max(0.0, scheduled_due - paid_to_date)
-            # settled = nothing left on this schedule: every instalment is
-            # either flagged settled by the loan book or reached by the
-            # recorded payments (cash plus the non-cash refinance row)
-            remaining_cash = paid_to_date
-            loan_outstanding = 0.0
-            for x in sched:
-                t = float(x.amount or 0.0)
-                take = min(remaining_cash, t)
-                if t - take > 0.005 and not x.paid:
-                    loan_outstanding += t - take
-                remaining_cash -= take
+            loan_outstanding = 0.0 if ln in superseded else sum(
+                float(x.amount or 0.0) - taken[x.id] for x in sched if not x.paid)
             loan_summaries.append({
                 "loan_number": ln,
                 "currency": ccy,
                 "instalments_scheduled": len(sched),
-                "instalments_paid": paid_count,
+                "instalments_paid": len(sched) - len(unpaid),
                 "total_scheduled": round(scheduled_total, 2),
                 "scheduled_due_to_date": round(scheduled_due, 2),
                 "paid_to_date": round(paid_to_date, 2),
                 "arrears": 0.0 if all_settled else round(arrears, 2),
-                "next_due_date": str(next_due.due_date) if next_due else None,
+                "next_due_date": str(next_due.due_date) if next_due and next_due.due_date else None,
                 "next_amount": float(next_due.amount or 0.0) if next_due else None,
                 "fully_settled": loan_outstanding <= 0.005,
             })
@@ -2133,12 +2202,8 @@ def startup_ledger(branch_id: int, business_id: int, ctx=Depends(require_perm("r
         "disbursed_grant_jod": round(disb_grant_jod, 3),
         "total_repaid_eur": round(repaid_eur, 2),
         "total_repaid_jod": round(repaid_jod, 3),
-        "principal_collected_eur": pos_now["principal_out_eur"] and round(
-            (float(case.disbursement_amount or 0.0) if sched_ccy == "EUR"
-             else float(case.disbursement_amount_jod or 0.0) / rate
-             ) - pos_now["principal_out_eur"], 2) or 0.0,
-        "charges_collected_eur": round(pos_now["settled_charges_i"] /
-                                       (rate if sched_ccy != "EUR" else 1.0), 2),
+        "principal_collected_eur": pos_now["collected_principal_eur"],
+        "charges_collected_eur": pos_now["collected_charges_eur"],
         # with a schedule the walk splits principal from charges; without one
         # the cash-flow view (disbursed minus everything repaid) is the best
         # available principal figure
@@ -2171,6 +2236,7 @@ def get_repayment(
 
 class RepaymentUpdateIn(BaseModel):
     payment_date: Optional[date] = None
+    loan_number: Optional[str] = None
     amount: Optional[float] = None
     exchange_rate: Optional[float] = None
     principal_amount: Optional[float] = None
@@ -2194,6 +2260,12 @@ def update_repayment(
     if not r or r.branch_id != branch_id:
         raise HTTPException(status_code=404, detail="Repayment record not found.")
 
+    if data.loan_number is not None:
+        try:
+            r.loan_number = _resolve_loan_number(
+                db, r.case_id, data.loan_number, r.business.name if r.business else "This startup")
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e))
     if data.payment_date is not None:
         r.payment_date = data.payment_date
     if data.amount is not None:

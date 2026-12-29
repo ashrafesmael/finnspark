@@ -630,6 +630,7 @@ export default function LoanRepayments() {
         <EditPaymentModal
           branchId={branchId}
           repayment={editingRepayment}
+          loans={borrowers.find((b) => b.business_id === editingRepayment.business_id)?.loans}
           onClose={() => { setShowEditModal(false); setEditingRepayment(null); }}
           onSuccess={() => {
             setShowEditModal(false)
@@ -643,9 +644,30 @@ export default function LoanRepayments() {
 }
 
 
+// Which loan a payment is for. Asked only when the startup has more than one;
+// with a single loan the server fills it in.
+function LoanSelect({ loans, value, onChange }) {
+  if ((loans || []).length < 2) return null
+  return (
+    <div>
+      <label className="xs strong" style={{display: "block", marginBottom: 4}}>Loan *</label>
+      <select value={value} onChange={(e) => onChange(e.target.value)} className="input" required>
+        <option value="">Select the loan this payment is for</option>
+        {loans.map((l) => (
+          <option key={l.loan_number} value={l.loan_number}>
+            {l.loan_number} ({l.currency}){l.closed ? ' — closed, restructured' : ''}
+          </option>
+        ))}
+      </select>
+    </div>
+  )
+}
+
+
 // Sub-component: Record Payment Modal
 function RecordPaymentModal({ branchId, borrowers, preselectedBusinessId, onClose, onSuccess }) {
   const [businessId, setBusinessId] = useState(preselectedBusinessId || (borrowers[0]?.business_id || ''))
+  const [loanNumber, setLoanNumber] = useState('')
   const [paymentDate, setPaymentDate] = useState(new Date().toISOString().split('T')[0])
   const [amountEur, setAmountEur] = useState('')
   const [exchangeRate, setExchangeRate] = useState(0.76)
@@ -682,6 +704,7 @@ function RecordPaymentModal({ branchId, borrowers, preselectedBusinessId, onClos
     try {
       await api.post(`/repayments/${branchId}/`, {
         business_id: Number(businessId),
+        loan_number: loanNumber,
         payment_date: paymentDate,
         amount: parseFloat(amountEur),
         currency: 'EUR',
@@ -714,18 +737,20 @@ function RecordPaymentModal({ branchId, borrowers, preselectedBusinessId, onClos
           <label className="xs strong" style={{display: "block", marginBottom: 4}}>Startup Borrower *</label>
           <select
             value={businessId}
-            onChange={(e) => setBusinessId(e.target.value)}
+            onChange={(e) => { setBusinessId(e.target.value); setLoanNumber('') }}
             className="input"
             required
           >
             <option value="">Select Startup</option>
             {borrowers.map((b) => (
               <option key={b.business_id} value={b.business_id}>
-                {b.company_name_en || b.company_name} (Outstanding: €{(b.outstanding_balance_eur || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })} / {(b.outstanding_balance_jod || 0).toLocaleString('en-US', { minimumFractionDigits: 3 })} JOD)
+                {b.company_name_en || b.company_name} (Outstanding: €{(b.outstanding_incl_charges_eur || 0).toLocaleString('en-US', { minimumFractionDigits: 2 })} / {(b.outstanding_incl_charges_jod || 0).toLocaleString('en-US', { minimumFractionDigits: 3 })} JOD)
               </option>
             ))}
           </select>
         </div>
+
+        <LoanSelect loans={selectedBorrower?.loans} value={loanNumber} onChange={setLoanNumber} />
 
         {selectedBorrower && (
           <div className="note-box">
@@ -739,7 +764,7 @@ function RecordPaymentModal({ branchId, borrowers, preselectedBusinessId, onClos
             </div>
             <div className="row spread strong" style={{borderTop: "1px solid var(--accent-soft)", paddingTop: 4, color: "var(--accent-strong)"}}>
               <span>Outstanding Balance:</span>
-              <span>€{(selectedBorrower.outstanding_balance_eur || 0).toLocaleString()} ({(selectedBorrower.outstanding_balance_jod || 0).toLocaleString()} JOD)</span>
+              <span>€{(selectedBorrower.outstanding_incl_charges_eur || 0).toLocaleString()} ({(selectedBorrower.outstanding_incl_charges_jod || 0).toLocaleString()} JOD)</span>
             </div>
           </div>
         )}
@@ -1075,7 +1100,8 @@ function StartupStatementModal({ branchId, businessId, onClose, onRecordPay }) {
 
 
 // Sub-component: Edit Payment Modal
-function EditPaymentModal({ branchId, repayment, onClose, onSuccess }) {
+function EditPaymentModal({ branchId, repayment, loans, onClose, onSuccess }) {
+  const [loanNumber, setLoanNumber] = useState(repayment.loan_number || '')
   const [paymentDate, setPaymentDate] = useState(repayment.payment_date || '')
   const [amountEur, setAmountEur] = useState(repayment.amount_eur || '')
   const [exchangeRate, setExchangeRate] = useState(repayment.exchange_rate || 0.76)
@@ -1091,6 +1117,7 @@ function EditPaymentModal({ branchId, repayment, onClose, onSuccess }) {
     setError('')
     try {
       await api.put(`/repayments/${branchId}/${repayment.id}/`, {
+        ...(loanNumber && { loan_number: loanNumber }),
         payment_date: paymentDate,
         amount: parseFloat(amountEur),
         exchange_rate: parseFloat(exchangeRate),
@@ -1114,6 +1141,8 @@ function EditPaymentModal({ branchId, repayment, onClose, onSuccess }) {
             {error}
           </div>
         )}
+
+        <LoanSelect loans={loans} value={loanNumber} onChange={setLoanNumber} />
 
         <div className="grid-2">
           <div>
@@ -1620,10 +1649,10 @@ function UploadBatchModal({ branchId, onClose, onUploaded }) {
           </div>
           {result.unmatched?.length > 0 && (
             <div className="warn-box stack-sm">
-              <b className="row gap" style={{marginBottom: 4, display: "flex"}}><AlertCircle size={14} /> {result.unmatched.length} row(s) skipped — startup not found in this branch:</b>
+              <b className="row gap" style={{marginBottom: 4, display: "flex"}}><AlertCircle size={14} /> {result.unmatched.length} row(s) skipped — startup or loan not recognised:</b>
               <ul className="list-disc ml-5">
                 {[...new Set(result.unmatched.map(u => u.startup))].map((s) => (
-                  <li key={s}>{s} <span className="warn-text">({result.unmatched.filter(u => u.startup === s).length} rows)</span></li>
+                  <li key={s}>{s} {result.unmatched.find(u => u.startup === s)?.reason || ''} <span className="warn-text">({result.unmatched.filter(u => u.startup === s).length} rows)</span></li>
                 ))}
               </ul>
               <p className="warn-text" style={{marginTop: 6}}>Add these startups to the branch (with their loan cases), then upload a follow-up batch for them.</p>
