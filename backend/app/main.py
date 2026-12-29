@@ -149,6 +149,11 @@ def _migrate(engine):
             conn.exec_driver_sql("ALTER TABLE investment_cases ADD COLUMN disbursement_amount_jod FLOAT DEFAULT 0")
             logger.info("added investment_cases.disbursement_amount_jod")
 
+    if "nationality" not in {c["name"] for c in insp.get_columns("business_founders")}:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("ALTER TABLE business_founders ADD COLUMN nationality VARCHAR(100)")
+            logger.info("added business_founders.nationality")
+
     if "name_en" not in {c["name"] for c in insp.get_columns("businesses")}:
         with engine.begin() as conn:
             conn.exec_driver_sql("ALTER TABLE businesses ADD COLUMN name_en VARCHAR(255)")

@@ -449,6 +449,9 @@ class BusinessFounder(Base):
     gender_id = Column(Integer, ForeignKey("genders.id"))
     age = Column(Integer, nullable=True)
     position = Column(String(160), default="")
+    # Country name from countries.COUNTRIES, recorded when the founder is screened.
+    # Not the same as the applicant's country, which is where they applied from.
+    nationality = Column(String(100), nullable=True)
 
     business = relationship("Business", back_populates="founders")
 

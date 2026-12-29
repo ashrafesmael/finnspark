@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from ..config import config
+from ..countries import COUNTRIES
 from ..database import get_db
 from ..deps import require_branch_access
 from ..models import Business, BusinessFounder, Document, ScreeningRecord
@@ -29,13 +30,28 @@ class ScreenNowIn(BaseModel):
     include_founders: bool = True
     include_business: bool = False   # the entrepreneur is the screening subject;
                                      # the startup organization is optional
-    country: str | None = None
+    country: str | None = None       # the organization's country of registration
+    nationalities: dict[int, str] = {}   # founder id -> country name
+
+
+def _founder_name(f: BusinessFounder) -> str:
+    return f"{f.first_name or ''} {f.last_name or ''}".strip()
+
+
+def _require_country(value: str | None, subject: str) -> str:
+    """Refuse to screen without a country: finnverify could not check it."""
+    if value not in COUNTRIES:
+        raise HTTPException(status_code=422, detail=(
+            f"{subject} is required before screening. "
+            "If the page does not ask for it, refresh and try again."))
+    return value
 
 
 def _screen_one(db: Session, business: Business, subject_type: str, name: str,
                 country: str | None, user_id: int | None,
                 doc_path: str | None = None, doc_name: str | None = None) -> ScreeningRecord:
-    """Screen one subject via finnverify and store the result."""
+    """Screen one subject via finnverify and store the result. With no country,
+    finnverify takes it from the ID document, or refuses if it cannot."""
     rec = ScreeningRecord(
         branch_id=business.branch_id, business_id=business.id,
         subject_type=subject_type, subject_name=name, status="queued",
@@ -50,10 +66,9 @@ def _screen_one(db: Session, business: Business, subject_type: str, name: str,
         "callback_url": f"{config.PUBLIC_BASE_URL}/api/screening/{business.branch_id}/{business.id}/callback/",
         "callback_key": config.FINNVERIFY_API_KEY,
     }
-    if subject_type == "business" and country:
-        payload["country"] = country
-    if subject_type == "individual" and country:
-        payload["nationality"] = country
+    if country:
+        payload["country" if subject_type == "business" else "nationality"] = country
+    payload["require_country"] = True
     if doc_path and os.path.exists(doc_path):
         import base64
         with open(doc_path, "rb") as fh:
@@ -75,7 +90,8 @@ def _screen_one(db: Session, business: Business, subject_type: str, name: str,
         rec.risk_score = data.get("risk_score")
         rec.flags = data.get("flags") or []
         rec.report_url = data.get("report_url")
-        rec.payload = data.get("analysis") or {}
+        rec.payload = {**(data.get("analysis") or {}), "country": data.get("country"),
+                       "country_source": data.get("country_source")}
         rec.pdf_base64 = data.get("report_pdf_base64")
         rec.status = "completed"
         rec.screened_at = datetime.utcnow()
@@ -84,6 +100,36 @@ def _screen_one(db: Session, business: Business, subject_type: str, name: str,
         logger.exception("screening failed for %s (%s)", name, subject_type)
         rec.flags = [f"Screening failed: {e}"]
     return rec
+
+
+def _id_documents(db: Session, business: Business, founders: list) -> dict:
+    """The uploaded document sent with each founder: one each, newest first.
+    finnverify checks the name on it, so a mismatched one is never relied on."""
+    docs = db.query(Document).filter(
+        Document.business_id == business.id,
+        Document.branch_id == business.branch_id,
+    ).order_by(Document.created_at.desc()).all()
+    docs = [d for d in docs if (d.mime or "").startswith(("image/", "application/pdf"))
+            and os.path.exists(os.path.join(config.MEDIA_DIR, d.file_path))]
+    return {f.id: d for f, d in zip(founders, docs)}
+
+
+@router.get("/screening/countries/")
+def screening_countries():
+    return COUNTRIES
+
+
+@router.get("/screening/{branch_id}/{business_id}/founders/")
+def screening_founders(branch_id: int, business_id: int, ctx=Depends(require_branch_access())):
+    """Who would be screened, their saved nationality and whether an ID will be read."""
+    db: Session = ctx["db"]
+    business = db.get(Business, business_id)
+    if not business or business.branch_id != branch_id:
+        raise HTTPException(status_code=404, detail="Business not found.")
+    founders = [f for f in business.founders if _founder_name(f)]
+    docs = _id_documents(db, business, founders)
+    return [{"id": f.id, "name": _founder_name(f), "nationality": f.nationality,
+             "document": docs[f.id].name if f.id in docs else None} for f in founders]
 
 
 @router.post("/screening/{branch_id}/{business_id}/screen-now/")
@@ -103,32 +149,40 @@ def screen_now(branch_id: int, business_id: int, data: ScreenNowIn | None = None
     if not business or business.branch_id != branch_id:
         raise HTTPException(status_code=404, detail="Business not found.")
 
+    # every country is settled before the first (paid) screening starts
+    founders = [f for f in business.founders if _founder_name(f)] if data.include_founders else []
+    id_docs = _id_documents(db, business, founders)
+    if data.include_business:
+        _require_country(data.country, "The startup's country of registration")
+    stated_by_staff = {}
+    for f in founders:
+        # An ID document is always read, unless staff answered because it could
+        # not be used. The saved nationality only serves founders without one.
+        stated = data.nationalities.get(f.id) or (None if f.id in id_docs else f.nationality)
+        if stated or f.id not in id_docs:
+            _require_country(stated, f"{_founder_name(f)}'s nationality")
+        stated_by_staff[f.id] = stated
+        f.nationality = stated or f.nationality
+
     records = []
-    country = data.country
 
     # the startup organization — optional (off by default)
     if data.include_business:
-        records.append(_screen_one(db, business, "business", business.name, country, user.id))
+        records.append(_screen_one(db, business, "business", business.name, data.country, user.id))
 
     # the entrepreneur(s) — natural person screening (default). Any KYC identity
     # documents uploaded for the business are sent along for OCR + extraction,
     # which enriches finnverify's screening (DOB, nationality, ...).
     if data.include_founders:
-        kyc_docs = db.query(Document).filter(
-            Document.business_id == business.id,
-            Document.branch_id == branch_id,
-        ).order_by(Document.created_at.desc()).all()
-        kyc_docs = [d for d in kyc_docs
-                    if (d.mime or "").startswith(("image/", "application/pdf"))]
-        for f in (business.founders or []):
-            name = f"{f.first_name or ''} {f.last_name or ''}".strip()
-            if not name:
-                continue
-            doc = kyc_docs.pop(0) if kyc_docs else None   # one doc per founder, newest first
-            records.append(_screen_one(
-                db, business, "founder", name, country, user.id,
+        for f in founders:
+            doc = id_docs.get(f.id)
+            rec = _screen_one(
+                db, business, "founder", _founder_name(f), stated_by_staff[f.id], user.id,
                 doc_path=os.path.join(config.MEDIA_DIR, doc.file_path) if doc else None,
-                doc_name=doc.name if doc else None))
+                doc_name=doc.name if doc else None)
+            records.append(rec)
+            if rec.status == "completed" and not stated_by_staff[f.id]:
+                f.nationality = rec.payload["country"]   # read from the document
 
     db.commit()
     db.refresh(business)

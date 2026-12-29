@@ -5,6 +5,7 @@ import { useAuth } from '../context/AuthContext'
 import { useFetch } from '../hooks/useFetch'
 import { DataTable, Pager, Modal } from '../components/ui'
 import BusinessDocsModal from './BusinessDocsModal'
+import ScreeningModal from './ScreeningModal'
 import api, { setAccessToken, getAccessToken } from '../api'
 
 const TABS = ['Businesses/Projects', 'Business files', 'Courses progress',
@@ -22,13 +23,15 @@ export default function ProgramDetail() {
   const [screeningResult, setScreeningResult] = useState(null)
   const [pdfViewer, setPdfViewer] = useState(null)   // {urls, name}
   const [docsBiz, setDocsBiz] = useState(null)
+  const [screenBiz, setScreenBiz] = useState(null)
   const pageSize = 12
 
-  const runScreening = async (biz, includeBusiness = false) => {
+  const runScreening = async (biz, nationalities) => {
+    setScreenBiz(null)
     setScreeningBusy((prev) => ({ ...prev, [biz.id]: true }))
     try {
       const res = await api.post(`/screening/${branch.id}/${biz.id}/screen-now/`,
-                                 { include_founders: true, include_business: includeBusiness })
+                                 { include_founders: true, include_business: false, nationalities })
       setScreeningResult(res.data)
       list.reload()
     } catch (err) {
@@ -113,7 +116,7 @@ export default function ProgramDetail() {
                   {screeningBadge(r)}
                   {can('disbursements.view') && (
                     <button className="btn ghost sm" disabled={screeningBusy[r.id]}
-                            onClick={() => runScreening(r, false)}
+                            onClick={() => setScreenBiz(r)}
                             title="Screen the entrepreneur(s) via finnverify (sanctions, PEP, adverse media)">
                       {screeningBusy[r.id] ? '⏳ …' : '🛡 Screen'}
                     </button>
@@ -163,6 +166,11 @@ export default function ProgramDetail() {
                            onClose={() => setDocsBiz(null)} />
       )}
 
+      {screenBiz && (
+        <ScreeningModal branchId={branch.id} business={screenBiz} onClose={() => setScreenBiz(null)}
+                        onScreen={(nationalities) => runScreening(screenBiz, nationalities)} />
+      )}
+
       {pdfViewer && (
         <Modal title={pdfViewer.name}
                onClose={() => { pdfViewer.urls.forEach((u) => URL.revokeObjectURL(u)); setPdfViewer(null) }} wide>
@@ -204,6 +212,13 @@ export default function ProgramDetail() {
                     </span>
                   </div>
 
+                  {p.country && r2.subject_type === 'founder' && (
+                    <div className="sm" style={{ marginTop: 8 }}>
+                      Nationality: <b>{p.country}</b> <span className="muted">
+                        {p.country_source === 'document' ? '(read from the ID document)' : '(entered by staff)'}</span>
+                    </div>
+                  )}
+
                   {cats.length > 0 && (
                     <div className="grid-2 gap" style={{ marginTop: 10 }}>
                       {cats.map(([label, v]) => {
@@ -221,7 +236,9 @@ export default function ProgramDetail() {
                             {fatf && (
                               <div className="xs muted" style={{ marginTop: 2 }}>
                                 {fatf.country || '—'} — {fatf.is_high_risk || fatf.is_grey_list
-                                  ? (fatf.reason || 'FATF-listed') : 'not on FATF lists'}
+                                  ? (fatf.reason || 'FATF-listed')
+                                  : !fatf.country || fatf.unrecognised || fatf.error || fatf.risk_level === 'unknown'
+                                    ? 'NOT CHECKED against FATF lists' : 'not on FATF lists'}
                               </div>
                             )}
                           </div>

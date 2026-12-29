@@ -21,12 +21,14 @@ def business_ser(b: Business, db: Session) -> dict:
     # AML screening summary (latest records via finnverify), for the
     # businesses table's screening column
     from ..models import ScreeningRecord
-    latest = {}
+    latest, founder = {}, None
     for r in db.query(ScreeningRecord).filter(
             ScreeningRecord.business_id == b.id).order_by(
             ScreeningRecord.created_at.desc()).limit(30):
         if r.subject_type not in latest:
             latest[r.subject_type] = r
+        if founder is None and r.subject_type == "founder" and r.status == "completed":
+            founder = r   # a refused or failed attempt must not hide the last result
     screening = {
         "subjects": [{"subject_type": r.subject_type, "subject_name": r.subject_name,
                       "risk_level": r.risk_level, "status": r.status,
@@ -35,7 +37,7 @@ def business_ser(b: Business, db: Session) -> dict:
     levels = [r.risk_level for r in latest.values() if r.risk_level]
     # the status pill reflects the FOUNDER (entrepreneur) screening only —
     # the organization screening result stays visible per-subject in the tooltip
-    founder = latest.get("founder")
+    founder = founder or latest.get("founder")
     screening["highest_risk"] = founder.risk_level if founder else (
         max(levels, key=lambda l: {"LOW": 1, "MEDIUM": 2, "HIGH": 3,
         "CRITICAL": 4}.get(l, 0)) if levels else None)
