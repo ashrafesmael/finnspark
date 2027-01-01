@@ -49,6 +49,7 @@ node_modules/
 # Uploaded Media
 backend/media/uploads/*
 !backend/media/uploads/.gitkeep
+backend/media/.pages/
 
 # Operating System & IDE Files
 .DS_Store

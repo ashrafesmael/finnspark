@@ -87,7 +87,6 @@ export default function Layout({ children }) {
       <div className="main">
         <header className="topbar">
           <div className="branch-switch">
-            <Building2 size={16} />
             <select value={branch?.id || ''} onChange={(e) => {
               const b = branches.find((x) => x.id === Number(e.target.value))
               if (b) switchBranch(b)
