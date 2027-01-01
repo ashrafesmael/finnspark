@@ -376,6 +376,7 @@ export default function Disbursements() {
         <CreateBatchModal
           branchId={branch.id}
           programs={programs}
+          cohorts={cohorts}
           onClose={() => setShowCreateModal(false)}
           onCreated={(newBatch) => {
             setShowCreateModal(false)
@@ -403,7 +404,7 @@ export default function Disbursements() {
 
 // ---------------------------------------------------------------- Create Batch Modal
 
-function CreateBatchModal({ branchId, programs, onClose, onCreated }) {
+function CreateBatchModal({ branchId, programs, cohorts = [], onClose, onCreated }) {
   const [programId, setProgramId] = useState(programs[0]?.id || '')
   const [paymentDate, setPaymentDate] = useState(new Date().toISOString().slice(0, 10))
   const [currency, setCurrency] = useState('EUR')
@@ -418,16 +419,18 @@ function CreateBatchModal({ branchId, programs, onClose, onCreated }) {
   const [startups, setStartups] = useState([])
   const [loadingStartups, setLoadingStartups] = useState(false)
 
-  // Fetch businesses for selected program to preview
+  // Fetch businesses for selected cohort to preview
   useEffect(() => {
     if (!programId || !cohortId) {
       setStartups([])
       return
     }
+    let cancelled = false
     setLoadingStartups(true)
     const enrolledIn = ['loan', 'cofinancing_grant'].includes(disbType) ? `&enrolled_in=${programId}` : ''
     api.get(`/v2/cohorts/${branchId}/${cohortId}/businesses/?page=1&page_size=100${enrolledIn}`)
       .then((res) => {
+        if (cancelled) return
         const rows = res.data?.results || []
         setStartups(rows.map((b) => ({
           business_id: b.id,
@@ -442,10 +445,13 @@ function CreateBatchModal({ branchId, programs, onClose, onCreated }) {
         })))
       })
       .catch((err) => {
-        console.error('Failed to load cohort businesses', err)
+        if (!cancelled) console.error('Failed to load cohort businesses', err)
       })
-      .finally(() => setLoadingStartups(false))
-  }, [programId, branchId])
+      .finally(() => {
+        if (!cancelled) setLoadingStartups(false)
+      })
+    return () => { cancelled = true }
+  }, [programId, cohortId, disbType, branchId])
 
   const handleGlobalDateChange = (newDate) => {
     setPaymentDate(newDate)
@@ -706,7 +712,11 @@ function CreateBatchModal({ branchId, programs, onClose, onCreated }) {
           <p className="muted center pad">Loading startups in cohort…</p>
         ) : startups.length === 0 ? (
           <div className="card pad center muted" style={{ margin: '12px 0' }}>
-            No enrolled startups found in this programme.
+            {!cohortId
+              ? 'Select a cohort to load its startups.'
+              : !programId
+                ? 'Select a programme to continue.'
+                : 'No enrolled startups found in this cohort.'}
           </div>
         ) : (
           <div className="table-wrap card" style={{ marginTop: '10px', maxHeight: '320px', overflowY: 'auto' }}>
